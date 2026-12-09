@@ -130,10 +130,12 @@ function extractSelectors(cssText: string): Set<string> {
   const withoutComments = cssText.replace(/\/\*[\s\S]*?\*\//g, '');
   // Remove @-rules content to avoid matching nested selectors incorrectly
   const withoutAtRules = withoutComments.replace(/@[^{]+\{[^}]*\}/g, '');
-  // Match selectors (everything before {)
-  const matches = withoutAtRules.matchAll(/([^{}@]+)\s*\{/g);
-  for (const match of matches) {
-    const selector = normalizeSelector(match[1]);
+  // Match selectors (everything before {). The brace is optional so text with no
+  // brace after it (a declaration block) is passed over in one match. Requiring it
+  // restarts the search at every character, which froze pages with long blocks.
+  const matches = withoutAtRules.matchAll(/([^{}@]+)(\{?)/g);
+  for (const [, text, openingBrace] of matches) {
+    const selector = openingBrace && normalizeSelector(text);
     if (selector) {
       selectors.add(selector);
     }
