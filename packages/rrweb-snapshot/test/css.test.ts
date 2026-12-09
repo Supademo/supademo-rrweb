@@ -323,4 +323,37 @@ describe('stringifyStylesheet smart merge', () => {
       '/* rrweb-cssom-rules */\n.a > .b { color: blue; }',
     );
   });
+
+  it('finds the selectors around a comment, an at-rule and a rule with no declarations', () => {
+    const sheet = sheetWithBrowserSelectors(
+      '/* .commented{} */.first {color:red}@media print{.nested{color:red}}.empty{}\n.last\n{color:red}',
+      ['.first', '.empty', '.last', '.commented'].map((selectorText) => ({
+        selectorText,
+        cssText: `${selectorText} { color: blue; }`,
+      })),
+    );
+
+    const [, cssomOnlyRules] = stringifyStylesheet(sheet)!.split(
+      '/* rrweb-cssom-rules */\n',
+    );
+    expect(cssomOnlyRules).toBe('.commented { color: blue; }');
+  });
+
+  it('stays fast when one rule has a very long declaration block', () => {
+    const declarations = '--token: rgb(1, 2, 3);'.repeat(5_000);
+    const sheet = sheetWithBrowserSelectors(`.theme{${declarations}}`, [
+      { selectorText: '.theme', cssText: '.theme { }' },
+      { selectorText: '.inserted', cssText: '.inserted { color: blue; }' },
+    ]);
+
+    const startedAt = performance.now();
+    const cssText = stringifyStylesheet(sheet);
+    const durationMs = performance.now() - startedAt;
+
+    expect(cssText).toBe(
+      `.theme{${declarations}}\n/* rrweb-cssom-rules */\n.inserted { color: blue; }`,
+    );
+    // Takes over 10 seconds if the search restarts at every character of the block
+    expect(durationMs).toBeLessThan(1_000);
+  });
 });
