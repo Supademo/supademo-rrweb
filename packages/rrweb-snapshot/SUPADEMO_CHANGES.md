@@ -227,6 +227,31 @@ The consuming application (e.g., Supademo Extension) can:
 
 ---
 
+### 15. Video Frame Capture
+
+**File:** `src/snapshot.ts`
+
+#### Problem
+
+Videos are blank in the demo when their source can't load on replay. WebRTC streams always hit this, as they're attached through `video.srcObject` and have no URL.
+
+#### Solution
+
+The `recordVideoFrames` option (default `false`) saves the visible frame of each `<video>`, using the canvas attributes from patch 10:
+
+| Video | Attributes |
+|-------|------------|
+| Frame is readable | `rr_dataURL`, no larger than the video is shown |
+| Reading throws (cross-origin) | `rr_skipReason: 'tainted'` and the bounds |
+| Masked by `maskTextClass` / `maskTextSelector` | `rr_skipReason: 'redacted'` and the bounds. The frame is never read |
+| Showing its own poster, no frame, or zero size | None |
+
+A video counts as masked when the mask is on the video, an ancestor, or a shadow host or same-origin iframe it's inside, even if that host has no children of its own.
+
+`poster` is left alone, as the extension hashes it to detect page changes. `record()` in `@supademo/rrweb` doesn't pass this option.
+
+---
+
 ## Animation Patches
 
 ### 11. Web Animations API Capture

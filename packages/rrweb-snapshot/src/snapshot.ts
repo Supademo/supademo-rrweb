@@ -311,24 +311,54 @@ export function needMaskingText(
     el = dom.parentElement(node)!;
   }
   try {
-    if (typeof maskTextClass === 'string') {
-      if (checkAncestors) {
-        if (el.closest(`.${maskTextClass}`)) return true;
-      } else {
-        if (el.classList.contains(maskTextClass)) return true;
-      }
-    } else {
-      if (classMatchesRegex(el, maskTextClass, checkAncestors)) return true;
-    }
-    if (maskTextSelector) {
-      if (checkAncestors) {
-        if (el.closest(maskTextSelector)) return true;
-      } else {
-        if (el.matches(maskTextSelector)) return true;
-      }
-    }
+    return matchesMask(el, maskTextClass, maskTextSelector, checkAncestors);
   } catch (e) {
     //
+  }
+  return false;
+}
+
+function matchesMask(
+  el: Element,
+  maskTextClass: string | RegExp,
+  maskTextSelector: string | null,
+  checkAncestors: boolean,
+): boolean {
+  if (typeof maskTextClass === 'string') {
+    if (checkAncestors) {
+      if (el.closest(`.${maskTextClass}`)) return true;
+    } else {
+      if (el.classList.contains(maskTextClass)) return true;
+    }
+  } else {
+    if (classMatchesRegex(el, maskTextClass, checkAncestors)) return true;
+  }
+  if (maskTextSelector) {
+    if (checkAncestors) {
+      if (el.closest(maskTextSelector)) return true;
+    } else {
+      if (el.matches(maskTextSelector)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * `needMaskingText` skips elements without children, so it misses a masked video,
+ * and a masked shadow host or iframe whose only content is in its own tree.
+ */
+function isVideoMasked(
+  video: HTMLVideoElement,
+  maskTextClass: string | RegExp,
+  maskTextSelector: string | null,
+): boolean {
+  let el: Element | null | undefined = video;
+  while (el) {
+    if (matchesMask(el, maskTextClass, maskTextSelector, true)) return true;
+    const root = dom.getRootNode(el);
+    el = isShadowRoot(root)
+      ? dom.host(root)
+      : (root as Document).defaultView?.frameElement;
   }
   return false;
 }
@@ -421,6 +451,8 @@ function serializeNode(
     blockSelector: string | null;
     ignoreSelector: string | null;
     needsMask: boolean;
+    maskTextClass: string | RegExp;
+    maskTextSelector: string | null;
     inlineStylesheet: boolean;
     maskInputOptions: MaskInputOptions;
     maskTextFn: MaskTextFn | undefined;
@@ -428,6 +460,7 @@ function serializeNode(
     dataURLOptions?: DataURLOptions;
     inlineImages: boolean;
     recordCanvas: boolean;
+    recordVideoFrames: boolean;
     keepIframeSrcFn: KeepIframeSrcFn;
     /**
      * `newlyAddedElement: true` skips scrollTop and scrollLeft check
@@ -443,6 +476,8 @@ function serializeNode(
     blockSelector,
     ignoreSelector,
     needsMask,
+    maskTextClass,
+    maskTextSelector,
     inlineStylesheet,
     maskInputOptions = {},
     maskTextFn,
@@ -450,6 +485,7 @@ function serializeNode(
     dataURLOptions = {},
     inlineImages,
     recordCanvas,
+    recordVideoFrames,
     keepIframeSrcFn,
     newlyAddedElement = false,
     cssCaptured = false,
@@ -484,12 +520,16 @@ function serializeNode(
         blockClass,
         blockSelector,
         ignoreSelector,
+        needsMask,
+        maskTextClass,
+        maskTextSelector,
         inlineStylesheet,
         maskInputOptions,
         maskInputFn,
         dataURLOptions,
         inlineImages,
         recordCanvas,
+        recordVideoFrames,
         keepIframeSrcFn,
         newlyAddedElement,
         rootId,
@@ -591,6 +631,85 @@ function extractHoverPseudoClass(cssText: string): string {
 //     second: '2-digit'
 //   });
 // }
+
+// Viewport-relative, for cropping the element from a screenshot when its pixels can't be read
+function getFallbackBounds(el: HTMLElement): attributes {
+  const rect = el.getBoundingClientRect();
+  const bounds: attributes = {
+    rr_x: rect.x,
+    rr_y: rect.y,
+    rr_width: rect.width,
+    rr_height: rect.height,
+    rr_dpr: window.devicePixelRatio,
+  };
+  if (
+    rect.bottom > 0 &&
+    rect.top < window.innerHeight &&
+    rect.right > 0 &&
+    rect.left < window.innerWidth
+  ) {
+    bounds.rr_inViewport = true;
+  }
+  return bounds;
+}
+
+function captureVideoFrame(
+  video: HTMLVideoElement,
+  options: {
+    doc: Document;
+    needsMask: boolean;
+    maskTextClass: string | RegExp;
+    maskTextSelector: string | null;
+    dataURLOptions: DataURLOptions;
+  },
+): attributes {
+  const { doc, needsMask, maskTextClass, maskTextSelector, dataURLOptions } =
+    options;
+  const { videoWidth, videoHeight } = video;
+  const { width, height } = video.getBoundingClientRect();
+  const isShowingOwnPoster =
+    video.getAttribute('poster') && video.paused && video.currentTime === 0;
+  if (
+    isShowingOwnPoster ||
+    video.readyState < 2 || // HAVE_CURRENT_DATA
+    videoWidth === 0 ||
+    width === 0 ||
+    height === 0
+  ) {
+    return {};
+  }
+
+  // Stays 'redacted' if the mask check throws (e.g. invalid selector), as snapshots are public
+  let skipReason = 'redacted';
+  try {
+    if (!needsMask && !isVideoMasked(video, maskTextClass, maskTextSelector)) {
+      skipReason = 'tainted';
+      // No larger than it's shown. Keeps the video's own ratio, as `object-fit` applies to posters too
+      const scale = Math.min(
+        1,
+        Math.max(width / videoWidth, height / videoHeight) *
+          window.devicePixelRatio,
+      );
+      // Not the shared `canvasService`: a cross-origin frame would taint it for images
+      const canvas = doc.createElement('canvas');
+      canvas.width = Math.ceil(videoWidth * scale);
+      canvas.height = Math.ceil(videoHeight * scale);
+      canvas
+        .getContext('2d')!
+        .drawImage(video, 0, 0, canvas.width, canvas.height);
+      return {
+        rr_dataURL: canvas.toDataURL(
+          dataURLOptions.type,
+          dataURLOptions.quality,
+        ),
+      };
+    }
+  } catch (e) {
+    // skipReason says why
+  }
+  return { rr_skipReason: skipReason, ...getFallbackBounds(video) };
+}
+
 function serializeElementNode(
   n: HTMLElement,
   options: {
@@ -598,12 +717,16 @@ function serializeElementNode(
     blockClass: string | RegExp;
     blockSelector: string | null;
     ignoreSelector: string | null;
+    needsMask: boolean;
+    maskTextClass: string | RegExp;
+    maskTextSelector: string | null;
     inlineStylesheet: boolean;
     maskInputOptions: MaskInputOptions;
     maskInputFn: MaskInputFn | undefined;
     dataURLOptions?: DataURLOptions;
     inlineImages: boolean;
     recordCanvas: boolean;
+    recordVideoFrames: boolean;
     keepIframeSrcFn: KeepIframeSrcFn;
     /**
      * `newlyAddedElement: true` skips scrollTop and scrollLeft check
@@ -616,12 +739,16 @@ function serializeElementNode(
     doc,
     blockClass,
     blockSelector,
+    needsMask,
+    maskTextClass,
+    maskTextSelector,
     inlineStylesheet,
     maskInputOptions = {},
     maskInputFn,
     dataURLOptions = {},
     inlineImages,
     recordCanvas,
+    recordVideoFrames,
     keepIframeSrcFn,
     newlyAddedElement = false,
     rootId,
@@ -762,19 +889,10 @@ function serializeElementNode(
     }
 
     // Always capture bounds for fallback cropping (viewport-relative coordinates)
-    const rect = n.getBoundingClientRect();
-    attributes.rr_x = rect.x;
-    attributes.rr_y = rect.y;
-    attributes.rr_width = rect.width;
-    attributes.rr_height = rect.height;
-    attributes.rr_dpr = window.devicePixelRatio;
-    if (rect.bottom > 0 && rect.top < window.innerHeight
-        && rect.right > 0 && rect.left < window.innerWidth) {
-      attributes.rr_inViewport = true;
-    }
+    Object.assign(attributes, getFallbackBounds(n));
 
     // Skip zero-dimension canvases (hidden or collapsed)
-    if (rect.width === 0 || rect.height === 0) {
+    if (attributes.rr_width === 0 || attributes.rr_height === 0) {
       attributes.rr_skipReason = 'zero-dimension';
     }
 
@@ -897,6 +1015,19 @@ function serializeElementNode(
     mediaAttributes.rr_mediaMuted = (n as HTMLMediaElement).muted;
     mediaAttributes.rr_mediaLoop = (n as HTMLMediaElement).loop;
     mediaAttributes.rr_mediaVolume = (n as HTMLMediaElement).volume;
+  }
+  // video frame
+  if (tagName === 'video' && recordVideoFrames && !needBlock) {
+    Object.assign(
+      attributes,
+      captureVideoFrame(n as HTMLVideoElement, {
+        doc,
+        needsMask,
+        maskTextClass,
+        maskTextSelector,
+        dataURLOptions,
+      }),
+    );
   }
   // Scroll
   if (!newlyAddedElement) {
@@ -1140,6 +1271,7 @@ export function serializeNodeWithId(
     keepIframeSrcFn?: KeepIframeSrcFn;
     inlineImages?: boolean;
     recordCanvas?: boolean;
+    recordVideoFrames?: boolean;
     preserveWhiteSpace?: boolean;
     onSerialize?: (n: Node) => unknown;
     onIframeLoad?: (
@@ -1173,6 +1305,7 @@ export function serializeNodeWithId(
     dataURLOptions = {},
     inlineImages = false,
     recordCanvas = false,
+    recordVideoFrames = false,
     onSerialize,
     onIframeLoad,
     iframeLoadTimeout = 5000,
@@ -1204,6 +1337,8 @@ export function serializeNodeWithId(
     blockSelector,
     ignoreSelector,
     needsMask,
+    maskTextClass,
+    maskTextSelector,
     inlineStylesheet,
     maskInputOptions,
     maskTextFn,
@@ -1211,6 +1346,7 @@ export function serializeNodeWithId(
     dataURLOptions,
     inlineImages,
     recordCanvas,
+    recordVideoFrames,
     keepIframeSrcFn,
     newlyAddedElement,
     cssCaptured,
@@ -1299,6 +1435,7 @@ export function serializeNodeWithId(
       dataURLOptions,
       inlineImages,
       recordCanvas,
+      recordVideoFrames,
       preserveWhiteSpace,
       onSerialize,
       onIframeLoad,
@@ -1377,6 +1514,7 @@ export function serializeNodeWithId(
             dataURLOptions,
             inlineImages,
             recordCanvas,
+            recordVideoFrames,
             preserveWhiteSpace,
             onSerialize,
             onIframeLoad,
@@ -1431,6 +1569,7 @@ export function serializeNodeWithId(
             dataURLOptions,
             inlineImages,
             recordCanvas,
+            recordVideoFrames,
             preserveWhiteSpace,
             onSerialize,
             onIframeLoad,
@@ -1473,6 +1612,7 @@ function snapshot(
     dataURLOptions?: DataURLOptions;
     inlineImages?: boolean;
     recordCanvas?: boolean;
+    recordVideoFrames?: boolean;
     preserveWhiteSpace?: boolean;
     onSerialize?: (n: Node) => unknown;
     onIframeLoad?: (
@@ -1499,6 +1639,7 @@ function snapshot(
     inlineStylesheet = true,
     inlineImages = false,
     recordCanvas = false,
+    recordVideoFrames = false,
     maskAllInputs = false,
     maskTextFn,
     maskInputFn,
@@ -1573,6 +1714,7 @@ function snapshot(
     dataURLOptions,
     inlineImages,
     recordCanvas,
+    recordVideoFrames,
     preserveWhiteSpace,
     onSerialize,
     onIframeLoad,
