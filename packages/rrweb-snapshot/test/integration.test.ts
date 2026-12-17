@@ -453,7 +453,7 @@ iframe.contentDocument.querySelector('center').clientHeight
 
     const { captured } = result;
     for (const name of ['light', 'shadow', 'frame']) {
-      expect(captured[name].rr_dataURL).toMatch(/^data:image\/png;base64,/);
+      expect(captured[name].rr_dataURL).toMatch(/^data:image\/webp;base64,/);
       expect(captured[name]).not.toHaveProperty('rr_skipReason');
     }
     for (const name of ['masked-shadow', 'masked-frame']) {
@@ -464,6 +464,64 @@ iframe.contentDocument.querySelector('center').clientHeight
       });
       expect(captured[name]).not.toHaveProperty('rr_dataURL');
     }
+    await page.close();
+  });
+
+  it('measures elements in iframes from the top frame', async () => {
+    const page: puppeteer.Page = await browser.newPage();
+    await page.goto(`${serverURL}/html`);
+    await page.setContent(
+      `<!DOCTYPE html>
+      <style>iframe { position: absolute; border: 2px solid; }</style>
+      <iframe id="visible" style="left: 100px; top: 50px"></iframe>
+      <iframe id="nested" style="left: 420px; top: 50px"></iframe>
+      <iframe id="below" style="top: 5000px"></iframe>`,
+      { waitUntil: 'load' },
+    );
+    const { captured, visibleIframe } = (await page.evaluate(`${code};
+      (() => {
+        const bodyOf = (id) => document.getElementById(id).contentDocument.body;
+        const addCanvas = (body, title, top) => {
+          body.insertAdjacentHTML('beforeend', '<canvas width="20" height="20" title="' + title + '" style="position: absolute; left: 0; top: ' + top + 'px"></canvas>');
+        };
+        addCanvas(bodyOf('visible'), 'visible', 10);
+        addCanvas(bodyOf('visible'), 'scrolled out of its iframe', 300);
+        addCanvas(bodyOf('below'), 'in an iframe out of view', 10);
+        for (const id of ['nested', 'below']) {
+          const inner = bodyOf(id).appendChild(bodyOf(id).ownerDocument.createElement('iframe'));
+          inner.style.cssText = 'position: absolute; left: 30px; top: 20px; border: 2px solid';
+          addCanvas(inner.contentDocument.body, 'nested in ' + id, 10);
+        }
+
+        const captured = {};
+        let visibleIframe;
+        return new Promise((resolve) => {
+          let frames = 0;
+          const collect = (node) => {
+            if (node.tagName === 'canvas') captured[node.attributes.title] = node.attributes;
+            if (node.attributes?.id === 'visible') visibleIframe = node.attributes;
+            (node.childNodes || []).forEach(collect);
+          };
+          collect(rrwebSnapshot.snapshot(document, {
+            recordCanvas: true,
+            onIframeLoad: (_, node) => {
+              collect(node);
+              if (++frames === 5) resolve({ captured, visibleIframe });
+            },
+          }));
+        });
+      })()
+    `)) as any;
+
+    const inViewport = Object.keys(captured).filter(
+      (title) => captured[title].rr_inViewport,
+    );
+    expect(Object.keys(captured)).toHaveLength(5);
+    expect(inViewport.sort()).toEqual(['nested in nested', 'visible']);
+    expect(captured.visible).toMatchObject({ rr_x: 102, rr_y: 62 });
+    expect(captured['nested in nested']).toMatchObject({ rr_x: 454, rr_y: 84 });
+    // Inside the border, where the iframe's content starts
+    expect(visibleIframe).toMatchObject({ rr_iframe_x: 102, rr_iframe_y: 52 });
     await page.close();
   });
 

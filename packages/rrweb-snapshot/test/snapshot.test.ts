@@ -618,11 +618,17 @@ describe('video frames', () => {
     const video = addVideo();
     expect(
       captureAttributes({
-        dataURLOptions: { type: 'image/webp', quality: 0.5 },
+        dataURLOptions: { type: 'image/jpeg', quality: 0.5 },
       }),
     ).toEqual({ rr_dataURL: 'data:image/webp;base64,frame' });
     expect(drawImage).toHaveBeenCalledWith(video, 0, 0, 320, 180);
-    expect(toDataURL).toHaveBeenCalledWith('image/webp', 0.5);
+    expect(toDataURL).toHaveBeenCalledWith('image/jpeg', 0.5);
+  });
+
+  it('saves the frame as WebP by default', () => {
+    addVideo();
+    captureAttributes();
+    expect(toDataURL).toHaveBeenCalledWith('image/webp', undefined);
   });
 
   it('covers the box in the own aspect ratio of the video, at the pixel ratio', () => {

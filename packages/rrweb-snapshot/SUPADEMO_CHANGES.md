@@ -178,12 +178,12 @@ Added flat attributes to canvas and iframe serialization to enable fallback capt
 1. **Canvas bounds** (always present for canvas elements):
    | Attribute | Type | Description |
    |-----------|------|-------------|
-   | `rr_x` | `number` | Viewport-relative X position |
-   | `rr_y` | `number` | Viewport-relative Y position |
+   | `rr_x` | `number` | X position in the top frame |
+   | `rr_y` | `number` | Y position in the top frame |
    | `rr_width` | `number` | Element width |
    | `rr_height` | `number` | Element height |
    | `rr_dpr` | `number` | `window.devicePixelRatio` at capture time |
-   | `rr_inViewport` | `true` | Only present if canvas is visible in viewport |
+   | `rr_inViewport` | `true` | Only present if canvas is visible in the viewport, through every iframe it's inside |
 
 2. **`rr_skipReason`** (only when capture fails):
    | Reason | Description |
@@ -198,12 +198,12 @@ Added flat attributes to canvas and iframe serialization to enable fallback capt
 3. **Iframe bounds** (on iframe elements):
    | Attribute | Type | Description |
    |-----------|------|-------------|
-   | `rr_iframe_x` | `number` | Iframe's viewport-relative X position |
-   | `rr_iframe_y` | `number` | Iframe's viewport-relative Y position |
+   | `rr_iframe_x` | `number` | X position of the iframe's content in the top frame, inside its border |
+   | `rr_iframe_y` | `number` | Y position of the iframe's content in the top frame, inside its border |
    | `rr_iframe_width` | `number` | Iframe width |
    | `rr_iframe_height` | `number` | Iframe height |
 
-   Used to translate canvas coordinates for canvases inside iframes.
+   A cross-origin parent can't be reached, so inside a cross-origin iframe all positions are measured from that iframe instead. Add `rr_iframe_x` / `rr_iframe_y` of every cross-origin iframe around the element (the ones with `rr_src`) to get its position in the top frame. Don't add them for same-origin iframes, as they're already included.
 
 #### Implementation
 
@@ -221,7 +221,7 @@ Before attempting `toDataURL()`, the code now:
 The consuming application (e.g., Supademo Extension) can:
 1. Detect `rr_skipReason` to identify uncapturable canvases
 2. Use `rr_x`, `rr_y`, `rr_width`, `rr_height` to crop the canvas region from a viewport screenshot
-3. For canvases in iframes, use `rr_iframe_*` attributes to translate coordinates to main frame space
+3. For canvases in cross-origin iframes, add `rr_iframe_x` and `rr_iframe_y` to translate coordinates to main frame space
 4. Use `rr_dpr` for accurate pixel scaling
 5. Check `rr_inViewport` to determine if the canvas is currently visible
 
@@ -241,7 +241,7 @@ The `recordVideoFrames` option (default `false`) saves the visible frame of each
 
 | Video | Attributes |
 |-------|------------|
-| Frame is readable | `rr_dataURL`, no larger than the video is shown |
+| Frame is readable | `rr_dataURL`, no larger than the video is shown. WebP unless `dataURLOptions.type` is set |
 | Reading throws (cross-origin) | `rr_skipReason: 'tainted'` and the bounds |
 | Masked by `maskTextClass` / `maskTextSelector` | `rr_skipReason: 'redacted'` and the bounds. The frame is never read |
 | Showing its own poster, no frame, or zero size | None |

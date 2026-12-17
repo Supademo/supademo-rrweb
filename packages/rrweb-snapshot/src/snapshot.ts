@@ -632,22 +632,51 @@ function extractHoverPseudoClass(cssText: string): string {
 //   });
 // }
 
-// Viewport-relative, for cropping the element from a screenshot when its pixels can't be read
+/**
+ * For cropping the element from a screenshot when its pixels can't be read.
+ * Measured from the top frame, or from the highest one reachable when a parent is cross-origin.
+ */
 function getFallbackBounds(el: HTMLElement): attributes {
-  const rect = el.getBoundingClientRect();
+  const { x, y, width, height } = el.getBoundingClientRect();
+  let win = el.ownerDocument.defaultView;
+  let inViewport = win !== null;
+  let offsetX = 0;
+  let offsetY = 0;
+  // The part of the element that shows, as each frame cuts off what's outside it
+  let left = x;
+  let top = y;
+  let right = x + width;
+  let bottom = y + height;
+
+  while (win) {
+    inViewport =
+      inViewport &&
+      bottom > 0 &&
+      top < win.innerHeight &&
+      right > 0 &&
+      left < win.innerWidth;
+    const frame = win.frameElement;
+    if (!frame) break;
+    const rect = frame.getBoundingClientRect();
+    const frameX = rect.x + frame.clientLeft;
+    const frameY = rect.y + frame.clientTop;
+    offsetX += frameX;
+    offsetY += frameY;
+    left = Math.max(left, 0) + frameX;
+    top = Math.max(top, 0) + frameY;
+    right = Math.min(right, win.innerWidth) + frameX;
+    bottom = Math.min(bottom, win.innerHeight) + frameY;
+    win = frame.ownerDocument.defaultView;
+  }
+
   const bounds: attributes = {
-    rr_x: rect.x,
-    rr_y: rect.y,
-    rr_width: rect.width,
-    rr_height: rect.height,
+    rr_x: x + offsetX,
+    rr_y: y + offsetY,
+    rr_width: width,
+    rr_height: height,
     rr_dpr: window.devicePixelRatio,
   };
-  if (
-    rect.bottom > 0 &&
-    rect.top < window.innerHeight &&
-    rect.right > 0 &&
-    rect.left < window.innerWidth
-  ) {
+  if (inViewport) {
     bounds.rr_inViewport = true;
   }
   return bounds;
@@ -699,7 +728,7 @@ function captureVideoFrame(
         .drawImage(video, 0, 0, canvas.width, canvas.height);
       return {
         rr_dataURL: canvas.toDataURL(
-          dataURLOptions.type,
+          dataURLOptions.type ?? 'image/webp', // PNG is several times larger for video
           dataURLOptions.quality,
         ),
       };
@@ -888,7 +917,7 @@ function serializeElementNode(
       }
     }
 
-    // Always capture bounds for fallback cropping (viewport-relative coordinates)
+    // Always capture bounds for fallback cropping
     Object.assign(attributes, getFallbackBounds(n));
 
     // Skip zero-dimension canvases (hidden or collapsed)
@@ -1117,15 +1146,15 @@ function serializeElementNode(
     delete attributes.src; // prevent auto loading
   }
 
-  // Always capture iframe bounds for canvas fallback cropping
-  // Canvas elements inside iframes have iframe-relative bounds, so we need
-  // the iframe's position in the parent frame to translate coordinates
+  // Always capture iframe bounds for fallback cropping: what's inside a cross-origin
+  // iframe can't be measured from the top frame, so consumers add the iframe's position
   if (tagName === 'iframe') {
-    const rect = n.getBoundingClientRect();
-    attributes.rr_iframe_x = rect.x;
-    attributes.rr_iframe_y = rect.y;
-    attributes.rr_iframe_width = rect.width;
-    attributes.rr_iframe_height = rect.height;
+    const bounds = getFallbackBounds(n);
+    // Where its content starts, inside the border
+    attributes.rr_iframe_x = (bounds.rr_x as number) + n.clientLeft;
+    attributes.rr_iframe_y = (bounds.rr_y as number) + n.clientTop;
+    attributes.rr_iframe_width = bounds.rr_width;
+    attributes.rr_iframe_height = bounds.rr_height;
   }
 
   let isCustomElement: true | undefined;
