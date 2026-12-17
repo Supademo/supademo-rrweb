@@ -368,6 +368,163 @@ iframe.contentDocument.querySelector('center').clientHeight
     assert(snapshot.includes('data:image/webp;base64,'));
   });
 
+  it('correctly saves the frame of MediaStream videos', async () => {
+    const page: puppeteer.Page = await browser.newPage();
+    await page.goto(`${serverURL}/html`);
+    await page.setContent(
+      `<!DOCTYPE html>
+      <div id="light"></div>
+      <div id="shadow"></div>
+      <div id="masked-shadow" class="rr-mask"></div>
+      <iframe id="frame"></iframe>
+      <iframe id="masked-frame" class="rr-mask"></iframe>`,
+      { waitUntil: 'load' },
+    );
+    const result = (await page.evaluate(`${code};
+      (async () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 640;
+        canvas.height = 360;
+        const ctx = canvas.getContext('2d');
+        const paint = () => {
+          ctx.fillStyle = 'rgb(255, 0, 0)';
+          ctx.fillRect(0, 0, 640, 360);
+        };
+        paint();
+        const timer = setInterval(paint, 20); // a stream only sends a frame when the canvas is painted
+        const stream = canvas.captureStream();
+
+        const byId = (id) => document.getElementById(id);
+        const parents = {
+          light: byId('light'),
+          shadow: byId('shadow').attachShadow({ mode: 'open' }),
+          'masked-shadow': byId('masked-shadow').attachShadow({ mode: 'open' }),
+          frame: byId('frame').contentDocument.body,
+          'masked-frame': byId('masked-frame').contentDocument.body,
+        };
+        await Promise.all(Object.entries(parents).map(async ([name, parent]) => {
+          const video = parent.ownerDocument.createElement('video');
+          video.title = name;
+          video.muted = true;
+          video.style.cssText = 'width: 160px; height: 90px';
+          video.srcObject = stream;
+          parent.appendChild(video);
+          await video.play();
+          await new Promise((resolve) => video.requestVideoFrameCallback(resolve));
+        }));
+
+        const captured = {};
+        const collect = (node) => {
+          if (node.tagName === 'video') captured[node.attributes.title] = node.attributes;
+          (node.childNodes || []).forEach(collect);
+        };
+        const before = document.documentElement.outerHTML;
+        await new Promise((resolve) => {
+          let frames = 0;
+          collect(rrwebSnapshot.snapshot(document, {
+            recordVideoFrames: true,
+            onIframeLoad: (_, node) => {
+              collect(node);
+              if (++frames === 2) resolve();
+            },
+          }));
+        });
+        clearInterval(timer);
+
+        if (!captured.light.rr_dataURL) throw new Error('No frame: ' + JSON.stringify(captured.light));
+        const image = new Image();
+        image.src = captured.light.rr_dataURL;
+        await image.decode();
+        ctx.drawImage(image, 0, 0);
+        return {
+          captured,
+          size: [image.width, image.height],
+          pixel: Array.from(ctx.getImageData(5, 5, 1, 1).data),
+          pageUnchanged: before === document.documentElement.outerHTML,
+        };
+      })()
+    `)) as any;
+
+    expect(result.size).toEqual([160, 90]);
+    const [red, green, blue] = result.pixel;
+    expect(red).toBeGreaterThan(200);
+    expect(green + blue).toBeLessThan(60);
+    expect(result.pageUnchanged).toBe(true);
+
+    const { captured } = result;
+    for (const name of ['light', 'shadow', 'frame']) {
+      expect(captured[name].rr_dataURL).toMatch(/^data:image\/webp;base64,/);
+      expect(captured[name]).not.toHaveProperty('rr_skipReason');
+    }
+    for (const name of ['masked-shadow', 'masked-frame']) {
+      expect(captured[name]).toMatchObject({
+        rr_skipReason: 'redacted',
+        rr_width: 160,
+        rr_height: 90,
+      });
+      expect(captured[name]).not.toHaveProperty('rr_dataURL');
+    }
+    await page.close();
+  });
+
+  it('measures elements in iframes from the top frame', async () => {
+    const page: puppeteer.Page = await browser.newPage();
+    await page.goto(`${serverURL}/html`);
+    await page.setContent(
+      `<!DOCTYPE html>
+      <style>iframe { position: absolute; border: 2px solid; }</style>
+      <iframe id="visible" style="left: 100px; top: 50px"></iframe>
+      <iframe id="nested" style="left: 420px; top: 50px"></iframe>
+      <iframe id="below" style="top: 5000px"></iframe>`,
+      { waitUntil: 'load' },
+    );
+    const { captured, visibleIframe } = (await page.evaluate(`${code};
+      (() => {
+        const bodyOf = (id) => document.getElementById(id).contentDocument.body;
+        const addCanvas = (body, title, top) => {
+          body.insertAdjacentHTML('beforeend', '<canvas width="20" height="20" title="' + title + '" style="position: absolute; left: 0; top: ' + top + 'px"></canvas>');
+        };
+        addCanvas(bodyOf('visible'), 'visible', 10);
+        addCanvas(bodyOf('visible'), 'scrolled out of its iframe', 300);
+        addCanvas(bodyOf('below'), 'in an iframe out of view', 10);
+        for (const id of ['nested', 'below']) {
+          const inner = bodyOf(id).appendChild(bodyOf(id).ownerDocument.createElement('iframe'));
+          inner.style.cssText = 'position: absolute; left: 30px; top: 20px; border: 2px solid';
+          addCanvas(inner.contentDocument.body, 'nested in ' + id, 10);
+        }
+
+        const captured = {};
+        let visibleIframe;
+        return new Promise((resolve) => {
+          let frames = 0;
+          const collect = (node) => {
+            if (node.tagName === 'canvas') captured[node.attributes.title] = node.attributes;
+            if (node.attributes?.id === 'visible') visibleIframe = node.attributes;
+            (node.childNodes || []).forEach(collect);
+          };
+          collect(rrwebSnapshot.snapshot(document, {
+            recordCanvas: true,
+            onIframeLoad: (_, node) => {
+              collect(node);
+              if (++frames === 5) resolve({ captured, visibleIframe });
+            },
+          }));
+        });
+      })()
+    `)) as any;
+
+    const inViewport = Object.keys(captured).filter(
+      (title) => captured[title].rr_inViewport,
+    );
+    expect(Object.keys(captured)).toHaveLength(5);
+    expect(inViewport.sort()).toEqual(['nested in nested', 'visible']);
+    expect(captured.visible).toMatchObject({ rr_x: 102, rr_y: 62 });
+    expect(captured['nested in nested']).toMatchObject({ rr_x: 454, rr_y: 84 });
+    // Inside the border, where the iframe's content starts
+    expect(visibleIframe).toMatchObject({ rr_iframe_x: 102, rr_iframe_y: 52 });
+    await page.close();
+  });
+
   it('should save background-clip: text; as the more compatible -webkit-background-clip: test;', async () => {
     const page: puppeteer.Page = await browser.newPage();
     await page.goto(`${serverURL}/html/background-clip-text.html`, {
