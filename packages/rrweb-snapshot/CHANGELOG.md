@@ -1,5 +1,11 @@
 # rrweb-snapshot
 
+## 3.0.12
+
+### Patch Changes
+
+- 56af509: Stop the CSSOM smart merge from freezing the page on inline styles with very long declaration blocks. Finding the selectors in an 880 KB `<style>` tag took over a minute and now takes a few milliseconds.
+
 ## 3.0.11
 
 ### Patch Changes

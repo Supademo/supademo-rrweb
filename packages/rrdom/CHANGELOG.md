@@ -1,5 +1,12 @@
 # rrdom
 
+## 3.0.7
+
+### Patch Changes
+
+- Updated dependencies [56af509]
+  - @supademo/rrweb-snapshot@3.0.12
+
 ## 3.0.6
 
 ### Patch Changes

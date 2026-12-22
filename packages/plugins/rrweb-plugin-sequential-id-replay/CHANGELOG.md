@@ -1,5 +1,11 @@
 # @supademo/rrweb-plugin-sequential-id-replay
 
+## 3.0.7
+
+### Patch Changes
+
+- @supademo/rrweb@3.0.7
+
 ## 3.0.6
 
 ### Patch Changes
