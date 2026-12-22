@@ -1,5 +1,11 @@
 # rrdom-nodejs
 
+## 3.0.7
+
+### Patch Changes
+
+- @supademo/rrdom@3.0.7
+
 ## 3.0.6
 
 ### Patch Changes
