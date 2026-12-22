@@ -1,5 +1,11 @@
 # rrvideo
 
+## 3.0.6
+
+### Patch Changes
+
+- @supademo/rrweb-player@3.0.6
+
 ## 3.0.5
 
 ### Patch Changes

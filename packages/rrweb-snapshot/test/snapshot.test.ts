@@ -2,7 +2,7 @@
  * @vitest-environment jsdom
  */
 import { JSDOM } from 'jsdom';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import snapshot, {
   _isBlockedElement,
@@ -524,5 +524,214 @@ describe('jsdom snapshot', () => {
     expect(sn).toMatchObject({
       type: 0,
     });
+  });
+});
+
+const makeRect = (x: number, y: number, width: number, height: number) =>
+  ({
+    x,
+    y,
+    width,
+    height,
+    top: y,
+    left: x,
+    bottom: y + height,
+    right: x + width,
+  } as DOMRect);
+
+describe('video frames', () => {
+  const drawImage = vi.fn();
+  let toDataURL: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      drawImage,
+    } as unknown as RenderingContext);
+    toDataURL = vi
+      .spyOn(HTMLCanvasElement.prototype, 'toDataURL')
+      .mockReturnValue('data:image/webp;base64,frame');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    drawImage.mockReset();
+    document.body.innerHTML = '';
+  });
+
+  const addVideo = (
+    parent: ParentNode = document.body,
+    state: Record<string, unknown> = {},
+    rect = makeRect(10, 20, 320, 180),
+  ) => {
+    const video = document.createElement('video');
+    // jsdom doesn't load or lay out videos
+    const loaded = {
+      readyState: 4,
+      videoWidth: 1280,
+      videoHeight: 720,
+      paused: false,
+      currentTime: 5,
+    };
+    for (const [key, value] of Object.entries({ ...loaded, ...state })) {
+      Object.defineProperty(video, key, { value });
+    }
+    video.getBoundingClientRect = () => rect;
+    parent.appendChild(video);
+    return video;
+  };
+
+  const findVideo = (node: serializedNodeWithId): elementNode | undefined => {
+    if ('tagName' in node && node.tagName === 'video') return node;
+    if (!('childNodes' in node)) return undefined;
+    for (const child of node.childNodes) {
+      const found = findVideo(child);
+      if (found) return found;
+    }
+    return undefined;
+  };
+
+  const captureAttributes = (options: Parameters<typeof snapshot>[1] = {}) => {
+    const sn = snapshot(document, { recordVideoFrames: true, ...options });
+    const { attributes } = findVideo(sn!)!;
+    return Object.fromEntries(
+      Object.entries(attributes).filter(([key]) => !key.startsWith('rr_media')),
+    );
+  };
+
+  const bounds = {
+    rr_x: 10,
+    rr_y: 20,
+    rr_width: 320,
+    rr_height: 180,
+    rr_dpr: 1,
+    rr_inViewport: true,
+  };
+
+  const expectRedacted = (attributes: Record<string, unknown>) => {
+    expect(attributes).toMatchObject({ rr_skipReason: 'redacted', ...bounds });
+    expect(attributes).not.toHaveProperty('rr_dataURL');
+    expect(drawImage).not.toHaveBeenCalled();
+    expect(toDataURL).not.toHaveBeenCalled();
+  };
+
+  it('captures the frame at the size it is shown', () => {
+    const video = addVideo();
+    expect(
+      captureAttributes({
+        dataURLOptions: { type: 'image/jpeg', quality: 0.5 },
+      }),
+    ).toEqual({ rr_dataURL: 'data:image/webp;base64,frame' });
+    expect(drawImage).toHaveBeenCalledWith(video, 0, 0, 320, 180);
+    expect(toDataURL).toHaveBeenCalledWith('image/jpeg', 0.5);
+  });
+
+  it('saves the frame as WebP by default', () => {
+    addVideo();
+    captureAttributes();
+    expect(toDataURL).toHaveBeenCalledWith('image/webp', undefined);
+  });
+
+  it('covers the box in the own aspect ratio of the video, at the pixel ratio', () => {
+    vi.stubGlobal('devicePixelRatio', 2);
+    const video = addVideo(undefined, {}, makeRect(0, 0, 200, 200));
+    captureAttributes();
+    vi.unstubAllGlobals();
+    expect(drawImage).toHaveBeenCalledWith(video, 0, 0, 712, 400);
+  });
+
+  it('does not upscale', () => {
+    const video = addVideo(undefined, { videoWidth: 160, videoHeight: 90 });
+    captureAttributes();
+    expect(drawImage).toHaveBeenCalledWith(video, 0, 0, 160, 90);
+  });
+
+  it('marks a cross-origin video as tainted', () => {
+    toDataURL.mockImplementation(() => {
+      throw new DOMException('tainted', 'SecurityError');
+    });
+    addVideo();
+    expect(captureAttributes()).toEqual({
+      rr_skipReason: 'tainted',
+      ...bounds,
+    });
+  });
+
+  it('leaves out rr_inViewport when scrolled out of view', () => {
+    addVideo(undefined, {}, makeRect(10, -500, 320, 180)).className = 'rr-mask';
+    expect(captureAttributes()).not.toHaveProperty('rr_inViewport');
+  });
+
+  it.each([
+    ['class', { maskTextClass: 'private' }],
+    ['class regex', { maskTextClass: /^priv/ }],
+    ['selector', { maskTextSelector: '.private' }],
+  ])('redacts a video masked directly by %s', (_, options) => {
+    addVideo().className = 'private';
+    expectRedacted(captureAttributes(options));
+  });
+
+  it('redacts a video masked through an ancestor', () => {
+    document.body.innerHTML = '<div class="rr-mask"><p></p></div>';
+    addVideo(document.querySelector('p')!);
+    expectRedacted(captureAttributes());
+  });
+
+  it.each([
+    ['with children', '<div class="rr-mask"><p>text</p></div>'],
+    ['without children', '<div class="rr-mask"></div>'],
+  ])('redacts a video masked through a shadow host %s', (_, html) => {
+    document.body.innerHTML = html;
+    const host = document.querySelector('.rr-mask')!;
+    addVideo(host.attachShadow({ mode: 'open' }));
+    expectRedacted(captureAttributes());
+  });
+
+  it('redacts when the mask selector is invalid', () => {
+    addVideo();
+    expectRedacted(captureAttributes({ maskTextSelector: '!!' }));
+  });
+
+  it('captures a video inside a shadow root', () => {
+    const host = document.body.appendChild(document.createElement('div'));
+    addVideo(host.attachShadow({ mode: 'open' }));
+    expect(captureAttributes()).toHaveProperty('rr_dataURL');
+  });
+
+  it.each([
+    ['has no frame loaded', { readyState: 1 }, undefined],
+    ['is audio only', { videoWidth: 0, videoHeight: 0 }, undefined],
+    ['has no width', {}, [0, 0, 0, 180] as const],
+    ['has no height', {}, [0, 0, 320, 0] as const],
+  ])('adds nothing when the video %s', (_, state, rect) => {
+    addVideo(undefined, state, rect && makeRect(...rect));
+    expect(captureAttributes()).toEqual({});
+  });
+
+  it('adds nothing while the video shows its own poster', () => {
+    const poster = 'http://localhost/poster.png';
+    addVideo(undefined, { paused: true, currentTime: 0 }).poster = poster;
+    expect(captureAttributes()).toEqual({ poster });
+  });
+
+  it('keeps the poster attribute of a video that has played', () => {
+    const poster = 'http://localhost/poster.png';
+    addVideo().poster = poster;
+    expect(captureAttributes()).toEqual({
+      poster,
+      rr_dataURL: 'data:image/webp;base64,frame',
+    });
+  });
+
+  it('never reads a blocked video', () => {
+    addVideo().className = 'rr-block';
+    captureAttributes();
+    expect(drawImage).not.toHaveBeenCalled();
+  });
+
+  it('is off by default', () => {
+    addVideo();
+    addVideo().className = 'rr-mask';
+    expect(captureAttributes({ recordVideoFrames: undefined })).toEqual({});
+    expect(drawImage).not.toHaveBeenCalled();
   });
 });
